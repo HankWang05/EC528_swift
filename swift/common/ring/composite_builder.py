@@ -92,6 +92,7 @@ rebuilding of the composite ring.
 import copy
 import json
 import os
+import stat
 
 from random import shuffle
 from tempfile import NamedTemporaryFile
@@ -525,6 +526,12 @@ class CompositeRingBuilder(object):
                 json.dump(metadata, fp)
                 fp.flush()
                 os.fsync(fp.fileno())
+            try:
+                existing_mode = stat.S_IMODE(os.stat(path_to_file).st_mode)
+                os.chmod(tempfile_name, existing_mode)
+            except OSError:
+                # this is for the first save, there's no file to overwrite
+                pass
             renamer(tempfile_name, path_to_file, fsync=True)
         except Exception:
             if tempfile_name is not None:

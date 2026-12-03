@@ -869,8 +869,8 @@ class TestCompositeRingBuilder(BaseTestCompositeBuilder):
             cb.save(cb_file)
             new_mode = stat.S_IMODE(os.stat(cb_file).st_mode)
             # A save may keep or remove permissions but never add any.
-            self.assertEqual(0, new_mode & ~mode,
-                             'save widened mode %04o to %04o'
+            self.assertEqual(mode, new_mode,
+                             'save changed mode from  %04o to %04o'
                              % (mode, new_mode))
 
     def test_first_save_mode_within_umask(self):

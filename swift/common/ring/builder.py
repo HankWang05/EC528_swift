@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import random
+import stat
 import uuid
 
 import pickle  # nosec: B403
@@ -1845,6 +1846,12 @@ class RingBuilder(object):
                 pickle.dump(self.to_dict(), fh, protocol=2)
                 fh.flush()
                 os.fsync(fh.fileno())
+            try:
+                existing_mode = stat.S_IMODE(os.stat(builder_file).st_mode)
+                os.chmod(temp_builder_filename, existing_mode)
+            except OSError:
+                # this is for the first save, there's no file to overwrite
+                pass
             renamer(temp_builder_filename, builder_file, fsync=True)
         except Exception:
             if temp_builder_filename is not None:
