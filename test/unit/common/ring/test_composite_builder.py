@@ -892,8 +892,9 @@ class TestCompositeRingBuilder(BaseTestCompositeBuilder):
                     self.assertEqual(mode, new_mode,
                                      'save changed mode from %04o to %04o'
                                      % (mode, new_mode))
-                    self.assertEqual(cb.version,
-                                     CompositeRingBuilder.load(cb_file).version)
+                    self.assertEqual(
+                        cb.version,
+                        CompositeRingBuilder.load(cb_file).version)
 
     def test_first_save_mode_within_umask(self):
         old_umask = os.umask(0o022)

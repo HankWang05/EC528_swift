@@ -2490,7 +2490,8 @@ class TestRingBuilder(unittest.TestCase):
 
     def test_save_chmod_failure(self):
         self._check_failed_save_preserves_builder(
-            mock.patch('os.chmod', side_effect=PermissionError('chmod failed')),
+            mock.patch('os.chmod',
+                       side_effect=PermissionError('chmod failed')),
             'chmod failed')
 
     def test_save_stat_failure(self):
