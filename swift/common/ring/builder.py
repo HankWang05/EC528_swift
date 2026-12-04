@@ -1848,10 +1848,11 @@ class RingBuilder(object):
                 os.fsync(fh.fileno())
             try:
                 existing_mode = stat.S_IMODE(os.stat(builder_file).st_mode)
-                os.chmod(temp_builder_filename, existing_mode)
-            except OSError:
-                # this is for the first save, there's no file to overwrite
+            except FileNotFoundError:
+                # First save, no existing permissions to preserve
                 pass
+            else:
+                os.chmod(temp_builder_filename, existing_mode)
             renamer(temp_builder_filename, builder_file, fsync=True)
         except Exception:
             if temp_builder_filename is not None:
