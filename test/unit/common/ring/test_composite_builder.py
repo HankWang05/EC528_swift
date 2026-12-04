@@ -861,7 +861,7 @@ class TestCompositeRingBuilder(BaseTestCompositeBuilder):
                              CompositeRingBuilder.load(cb_file).version)
         self.assertEqual(before, set(os.listdir(self.tmpdir)))
 
-    def test_save_does_not_widen_file_mode(self):
+    def test_save_does_not_change_file_mode(self):
         cb, cb_file, good_bytes, expected = self._save_composite()
         for mode in (0o600, 0o640, 0o644, 0o660, 0o664):
             os.chmod(cb_file, mode)
