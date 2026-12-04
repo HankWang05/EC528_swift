@@ -689,6 +689,25 @@ class TestCompositeRingBuilder(BaseTestCompositeBuilder):
                        side_effect=OSError('injected rename failure')),
             'injected rename failure')
 
+    def test_save_chmod_failure(self):
+        self._check_failed_save_preserves_composite(
+            mock.patch('os.chmod',
+                       side_effect=PermissionError('injected chmod failure')),
+            'injected chmod failure')
+
+    def test_save_stat_failure(self):
+        target = os.path.abspath(os.path.join(
+            self.tmpdir, 'test-composite-ring.json'))
+        real_stat = os.stat
+
+        def fail_target(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError('injected stat failure')
+            return real_stat(path, *args, **kwargs)
+
+        self._check_failed_save_preserves_composite(
+            mock.patch('os.stat', fail_target), 'injected stat failure')
+
     def test_save_failed_first_save_creates_no_file(self):
         builders = self.create_sample_ringbuilders(2)
         cb, _ = self._make_composite_builder(builders)
@@ -862,16 +881,19 @@ class TestCompositeRingBuilder(BaseTestCompositeBuilder):
         self.assertEqual(before, set(os.listdir(self.tmpdir)))
 
     def test_save_does_not_change_file_mode(self):
-        cb, cb_file, good_bytes, expected = self._save_composite()
+        cb, cb_file, _, _ = self._save_composite()
         for mode in (0o600, 0o640, 0o644, 0o660, 0o664):
-            os.chmod(cb_file, mode)
-            cb.version += 1
-            cb.save(cb_file)
-            new_mode = stat.S_IMODE(os.stat(cb_file).st_mode)
-            # A save may keep or remove permissions but never add any.
-            self.assertEqual(mode, new_mode,
-                             'save changed mode from  %04o to %04o'
-                             % (mode, new_mode))
+            with self.subTest(mode=oct(mode)):
+                os.chmod(cb_file, mode)
+                for _ in range(3):
+                    cb.version += 1
+                    cb.save(cb_file)
+                    new_mode = stat.S_IMODE(os.stat(cb_file).st_mode)
+                    self.assertEqual(mode, new_mode,
+                                     'save changed mode from %04o to %04o'
+                                     % (mode, new_mode))
+                    self.assertEqual(cb.version,
+                                     CompositeRingBuilder.load(cb_file).version)
 
     def test_first_save_mode_within_umask(self):
         old_umask = os.umask(0o022)

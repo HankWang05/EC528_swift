@@ -15,6 +15,8 @@
 
 import copy
 import errno
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest import mock
 import operator
 import os
@@ -2364,6 +2366,145 @@ class TestRingBuilder(unittest.TestCase):
             self.assertEqual(rb.version,
                              ring.RingBuilder.load(builder_file).version)
         self.assertEqual(['test_save.builder'], os.listdir(self.testdir))
+
+    def test_save_to_new_path_leaves_original(self):
+        rb = self._make_save_test_builder()
+        original = os.path.join(self.testdir, 'original.builder')
+        data, expected = self._save_and_snapshot(rb, original)
+        target = os.path.join(self.testdir, 'copy.builder')
+        rb.version += 1
+        rb.save(target)
+        self._assert_builder_unchanged(original, data, expected)
+        self.assertEqual(dict(expected, version=rb.version),
+                         ring.RingBuilder.load(target).to_dict())
+        self.assertEqual(['copy.builder', 'original.builder'],
+                         sorted(os.listdir(self.testdir)))
+
+    def test_save_retry_after_failure(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'retry.builder')
+        data, expected = self._save_and_snapshot(rb, path)
+        rb.version += 1
+        with mock.patch('swift.common.ring.builder.renamer',
+                        side_effect=OSError('rename failed')):
+            with self.assertRaisesRegex(OSError, 'rename failed'):
+                rb.save(path)
+        self._assert_builder_unchanged(path, data, expected)
+        rb.save(path)
+        self.assertEqual(dict(expected, version=rb.version),
+                         ring.RingBuilder.load(path).to_dict())
+        self.assertEqual(['retry.builder'], os.listdir(self.testdir))
+
+    def test_save_readers_see_old_or_new_file(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'reader.builder')
+        rb.save(path)
+        old = ring.RingBuilder.load(path).to_dict()
+        rb.version += 1
+        seen = []
+        rename = os.rename
+
+        def observe(src, dst):
+            seen.append(ring.RingBuilder.load(path).to_dict())
+            rename(src, dst)
+            seen.append(ring.RingBuilder.load(path).to_dict())
+
+        with mock.patch('os.rename', observe):
+            rb.save(path)
+        self.assertEqual([old, dict(old, version=rb.version)], seen)
+
+    def test_save_with_concurrent_reader(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'live.builder')
+        rb.save(path)
+        old = ring.RingBuilder.load(path).to_dict()
+        first = rb.version
+        last = first + 20
+        ready, updated, stop = Event(), Event(), Event()
+
+        def read():
+            while not stop.is_set():
+                state = ring.RingBuilder.load(path).to_dict()
+                version = state['version']
+                self.assertTrue(first <= version <= last)
+                self.assertEqual(dict(old, version=version), state)
+                ready.set()
+                if version > first:
+                    updated.set()
+                stop.wait(0.001)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(read)
+            try:
+                self.assertTrue(ready.wait(5), 'reader did not start')
+                for version in range(first + 1, last + 1):
+                    rb.version = version
+                    rb.save(path)
+                    if version == first + 1:
+                        self.assertTrue(updated.wait(5), 'update unseen')
+            finally:
+                stop.set()
+                reader.result(timeout=5)
+        self.assertEqual(last, ring.RingBuilder.load(path).version)
+
+    def test_save_keeps_pickle_format(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'format.builder')
+        rb.save(path)
+        rb.version += 1
+        rb.save(path)
+        with open(path, 'rb') as fp:
+            self.assertEqual(b'\x80\x02', fp.read(2))  # Pickle protocol 2
+            fp.seek(0)
+            self.assertEqual(rb.to_dict(), pickle.load(fp))
+            self.assertEqual(b'', fp.read())
+
+    def test_save_does_not_change_file_mode(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'mode.builder')
+        rb.save(path)
+        initial_id = rb.id
+        for mode in (0o600, 0o640, 0o644, 0o660, 0o664):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(path, mode)
+                for _ in range(3):
+                    rb.version += 1
+                    rb.save(path)
+                    self.assertEqual(mode, stat.S_IMODE(os.stat(path).st_mode))
+                    loaded = ring.RingBuilder.load(path)
+                    self.assertEqual(rb.version, loaded.version)
+                    self.assertEqual(initial_id, loaded.id)
+
+    def test_first_save_mode_within_umask(self):
+        rb = self._make_save_test_builder()
+        for mask in (0o022, 0o077, 0o277):
+            with self.subTest(mask=oct(mask)):
+                path = os.path.join(self.testdir, '%03o.builder' % mask)
+                previous = os.umask(mask)
+                try:
+                    rb.save(path)
+                finally:
+                    os.umask(previous)
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+                self.assertEqual(0, mode & ~(0o666 & ~mask))
+
+    def test_save_chmod_failure(self):
+        self._check_failed_save_preserves_builder(
+            mock.patch('os.chmod', side_effect=PermissionError('chmod failed')),
+            'chmod failed')
+
+    def test_save_stat_failure(self):
+        target = os.path.abspath(os.path.join(self.testdir,
+                                              'test_save.builder'))
+        real_stat = os.stat
+
+        def fail_target(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError('stat failed')
+            return real_stat(path, *args, **kwargs)
+
+        self._check_failed_save_preserves_builder(
+            mock.patch('os.stat', fail_target), 'stat failed')
 
     def test_id(self):
         rb = ring.RingBuilder(8, 3, 1)
