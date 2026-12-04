@@ -15,11 +15,15 @@
 
 import copy
 import errno
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest import mock
 import operator
 import os
 import unittest
 import pickle
+import stat
+import tempfile
 from array import array
 from collections import Counter, defaultdict
 from math import ceil
@@ -44,6 +48,36 @@ def _partition_counts(builder, key='id'):
     return Counter(builder.devs[dev_id][key]
                    for part2dev_id in builder._replica2part2dev
                    for dev_id in part2dev_id)
+
+
+class _ObservedFile(object):
+    """
+    Wrap a file object, recording explicit flush and close calls in events,
+    and optionally failing the explicit flush.
+    """
+
+    def __init__(self, handle, events, flush_error=None):
+        self.handle = handle
+        self.events = events
+        self.flush_error = flush_error
+
+    def __getattr__(self, name):
+        return getattr(self.handle, name)
+
+    def __enter__(self):
+        self.handle.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        result = self.handle.__exit__(*args)
+        self.events.append('close')
+        return result
+
+    def flush(self):
+        if self.flush_error is not None:
+            raise self.flush_error
+        self.handle.flush()
+        self.events.append('flush')
 
 
 class TestRingBuilder(unittest.TestCase):
@@ -2068,10 +2102,7 @@ class TestRingBuilder(unittest.TestCase):
         self.assertEqual(loaded_rb.dev_id_bytes, 2)
         self.assertEqual(loaded_rb._replica2part2dev[0].itemsize, 2)
 
-    @mock.patch('builtins.open', autospec=True)
-    @mock.patch('swift.common.ring.builder.pickle.dump', autospec=True)
-    def test_save(self, mock_pickle_dump, mock_open):
-        mock_open.return_value = mock_fh = mock.MagicMock()
+    def _make_save_test_builder(self):
         rb = ring.RingBuilder(8, 3, 1)
         devs = [{'id': 0, 'region': 0, 'zone': 0, 'weight': 1,
                  'ip': '127.0.0.0', 'port': 10000, 'device': 'sda1',
@@ -2087,11 +2118,394 @@ class TestRingBuilder(unittest.TestCase):
         for d in devs:
             rb.add_dev(d)
         rb.rebalance()
-        rb.save('some.builder')
-        mock_open.assert_called_once_with('some.builder', 'wb')
-        mock_pickle_dump.assert_called_once_with(rb.to_dict(),
-                                                 mock_fh.__enter__(),
-                                                 protocol=2)
+        return rb
+
+    def _save_and_snapshot(self, rb, builder_file):
+        # Save the builder and return what an unchanged file must contain.
+        rb.save(builder_file)
+        with open(builder_file, 'rb') as f:
+            good_bytes = f.read()
+        # Compare loaded states to include load-time metadata normalization.
+        expected = ring.RingBuilder.load(builder_file).to_dict()
+        return good_bytes, expected
+
+    def _assert_builder_unchanged(self, builder_file, good_bytes, expected):
+        with open(builder_file, 'rb') as f:
+            self.assertEqual(good_bytes, f.read())
+        loaded_rb = ring.RingBuilder.load(builder_file)
+        self.assertEqual(expected, loaded_rb.to_dict())
+
+    def _check_failed_save_preserves_builder(self, patcher, message):
+        rb = self._make_save_test_builder()
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+        good_bytes, expected = self._save_and_snapshot(rb, builder_file)
+        # Change the builder so a completed save would change the file.
+        rb.version += 1
+        before = set(os.listdir(self.testdir))
+        with patcher:
+            with self.assertRaises(OSError) as cm:
+                rb.save(builder_file)
+        # The injected error, not some other OSError, reached the caller.
+        self.assertEqual(message, str(cm.exception))
+        # The old builder survives and no temporary file is left behind.
+        self.assertEqual(before, set(os.listdir(self.testdir)))
+        self._assert_builder_unchanged(builder_file, good_bytes, expected)
+
+    def test_save(self):
+        rb = self._make_save_test_builder()
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+
+        # A successful first save should create a loadable builder and
+        # leave no temporary file behind.
+        rb.save(builder_file)
+        self.assertTrue(os.path.isfile(builder_file))
+        self.assertEqual(['test_save.builder'], os.listdir(self.testdir))
+
+        # Compare loaded states to include load-time metadata normalization.
+        expected = ring.RingBuilder.load(builder_file).to_dict()
+
+        # Saving again should preserve the builder's saved state.
+        rb.save(builder_file)
+        self.assertEqual(['test_save.builder'], os.listdir(self.testdir))
+
+        actual = ring.RingBuilder.load(builder_file).to_dict()
+        self.assertEqual(expected, actual)
+
+    def test_save_partial_dump_does_nothing(self):
+        rb = self._make_save_test_builder()
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+        good_bytes, expected = self._save_and_snapshot(rb, builder_file)
+
+        def half_dump(obj, fh, protocol=None, **kwargs):
+            # Simulate a crash part-way through writing the pickle stream:
+            # write only half the bytes, then fail.
+            payload = pickle.dumps(obj, protocol=protocol or 2)
+            fh.write(payload[:len(payload) // 2])
+            fh.flush()
+            # A process killed at this point would leave the live builder
+            # exactly as it is now.
+            self._assert_builder_unchanged(builder_file, good_bytes, expected)
+            raise OSError('simulated failure during dump')
+
+        # Change the builder so a completed save would change the file.
+        rb.version += 1
+        before = set(os.listdir(self.testdir))
+        with mock.patch('swift.common.ring.builder.pickle.dump', half_dump):
+            with self.assertRaises(OSError) as cm:
+                rb.save(builder_file)
+        self.assertEqual('simulated failure during dump', str(cm.exception))
+
+        # The builder file is unchanged and no temp file is left behind.
+        self.assertEqual(before, set(os.listdir(self.testdir)))
+        self._assert_builder_unchanged(builder_file, good_bytes, expected)
+
+    def test_save_explicit_flush_failure(self):
+        real_tempfile = tempfile.NamedTemporaryFile
+
+        def failing_flush_tempfile(*args, **kwargs):
+            return _ObservedFile(real_tempfile(*args, **kwargs), [],
+                                 flush_error=OSError('injected flush failure'))
+
+        self._check_failed_save_preserves_builder(
+            mock.patch('swift.common.ring.builder.NamedTemporaryFile',
+                       failing_flush_tempfile),
+            'injected flush failure')
+
+    def test_save_fsync_failure(self):
+        self._check_failed_save_preserves_builder(
+            mock.patch('os.fsync',
+                       side_effect=OSError('injected fsync failure')),
+            'injected fsync failure')
+
+    def test_save_rename_failure(self):
+        # renamer() retries os.rename once; both attempts fail here.
+        self._check_failed_save_preserves_builder(
+            mock.patch('os.rename',
+                       side_effect=OSError('injected rename failure')),
+            'injected rename failure')
+
+    def test_save_failed_first_save_resets_id(self):
+        rb = self._make_save_test_builder()
+        self.assertIsNone(rb._id)
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+        with mock.patch('swift.common.ring.builder.pickle.dump',
+                        side_effect=OSError('injected first-save failure')):
+            with self.assertRaises(OSError) as cm:
+                rb.save(builder_file)
+        self.assertEqual('injected first-save failure', str(cm.exception))
+        # The id assigned for this save was never persisted, so it is reset,
+        # and neither the builder nor a temporary file exists.
+        self.assertIsNone(rb._id)
+        self.assertEqual([], os.listdir(self.testdir))
+
+    def test_save_cleanup_failure_keeps_original_error(self):
+        rb = self._make_save_test_builder()
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+        good_bytes, expected = self._save_and_snapshot(rb, builder_file)
+        rb.version += 1
+        unlinked = []
+
+        def failing_unlink(path, *args, **kwargs):
+            unlinked.append(path)
+            raise OSError('injected unlink failure')
+
+        with mock.patch('os.fsync',
+                        side_effect=OSError('injected fsync failure')), \
+                mock.patch('os.unlink', failing_unlink):
+            with self.assertRaises(OSError) as cm:
+                rb.save(builder_file)
+        self.assertEqual('injected fsync failure', str(cm.exception))
+        self.assertEqual(1, len(unlinked))
+        self._assert_builder_unchanged(builder_file, good_bytes, expected)
+        # Cleanup could not run, so only that attempt's file remains.
+        self.assertEqual(
+            sorted(['test_save.builder', os.path.basename(unlinked[0])]),
+            sorted(os.listdir(self.testdir)))
+
+    def test_save_durability_order(self):
+        rb = self._make_save_test_builder()
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+        good_bytes, expected = self._save_and_snapshot(rb, builder_file)
+        rb.version += 1
+        events, temp_files = [], []
+        real_tempfile = tempfile.NamedTemporaryFile
+        real_dump, real_fsync, real_rename = pickle.dump, os.fsync, os.rename
+
+        def observed_tempfile(*args, **kwargs):
+            handle = real_tempfile(*args, **kwargs)
+            temp_files.append(os.path.abspath(handle.name))
+            return _ObservedFile(handle, events)
+
+        def observed_dump(obj, fh, *args, **kwargs):
+            # The live builder is untouched while the new one is written.
+            self._assert_builder_unchanged(builder_file, good_bytes, expected)
+            real_dump(obj, fh, *args, **kwargs)
+            events.append('serialize')
+
+        def observed_fsync(fd):
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+            if not is_dir:
+                self._assert_builder_unchanged(
+                    builder_file, good_bytes, expected)
+            real_fsync(fd)
+            events.append('directory_fsync' if is_dir else 'file_fsync')
+
+        def observed_rename(old, new):
+            # The temporary file sits beside the builder, is complete, and
+            # the old builder is still intact until the rename.
+            self.assertEqual(temp_files[-1], os.path.abspath(old))
+            self.assertEqual(os.path.abspath(builder_file),
+                             os.path.abspath(new))
+            self.assertEqual(os.path.dirname(os.path.abspath(builder_file)),
+                             os.path.dirname(os.path.abspath(old)))
+            with open(old, 'rb') as f:
+                self.assertEqual(rb.to_dict(), pickle.load(f))
+            self._assert_builder_unchanged(builder_file, good_bytes, expected)
+            real_rename(old, new)
+            events.append('rename')
+
+        with mock.patch('swift.common.ring.builder.NamedTemporaryFile',
+                        observed_tempfile), \
+                mock.patch('swift.common.ring.builder.pickle.dump',
+                           observed_dump), \
+                mock.patch('os.fsync', observed_fsync), \
+                mock.patch('os.rename', observed_rename):
+            rb.save(builder_file)
+
+        self.assertEqual(['serialize', 'flush', 'file_fsync', 'close',
+                          'rename', 'directory_fsync'], events)
+        self.assertEqual(1, len(temp_files))
+        self.assertFalse(os.path.exists(temp_files[0]))
+        self.assertEqual(['test_save.builder'], os.listdir(self.testdir))
+        loaded_rb = ring.RingBuilder.load(builder_file)
+        self.assertEqual(rb.version, loaded_rb.version)
+        # load() adds replication fields to each device dict, so compare
+        # device ids rather than the dicts themselves.
+        for part in range(loaded_rb.parts):
+            self.assertEqual(
+                [dev['id'] for dev in rb.get_part_devices(part)],
+                [dev['id'] for dev in loaded_rb.get_part_devices(part)])
+
+    def test_save_after_stale_temp_file(self):
+        # A writer killed before its rename can leave a temporary file
+        # behind; it must not block or be confused with a later save.
+        rb = self._make_save_test_builder()
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+        rb.save(builder_file)
+        stale_file = builder_file + 'stale'
+        with open(stale_file, 'wb') as f:
+            f.write(b'half-written builder')
+        rb.version += 1
+        rb.save(builder_file)
+        self.assertEqual(rb.version,
+                         ring.RingBuilder.load(builder_file).version)
+        with open(stale_file, 'rb') as f:
+            self.assertEqual(b'half-written builder', f.read())
+        self.assertEqual(
+            sorted(['test_save.builder', 'test_save.builderstale']),
+            sorted(os.listdir(self.testdir)))
+
+    def test_save_relative_path(self):
+        # swift-ring-builder is commonly run from the ring directory with a
+        # bare builder name.
+        rb = self._make_save_test_builder()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.testdir)
+        rb.save('relative.builder')
+        self.assertEqual(['relative.builder'], os.listdir(self.testdir))
+        loaded_rb = ring.RingBuilder.load(
+            os.path.join(self.testdir, 'relative.builder'))
+        self.assertEqual(rb.version, loaded_rb.version)
+
+    def test_save_repeatedly_leaves_no_temp_files(self):
+        rb = self._make_save_test_builder()
+        builder_file = os.path.join(self.testdir, 'test_save.builder')
+        for _ in range(10):
+            rb.version += 1
+            rb.save(builder_file)
+            self.assertEqual(rb.version,
+                             ring.RingBuilder.load(builder_file).version)
+        self.assertEqual(['test_save.builder'], os.listdir(self.testdir))
+
+    def test_save_to_new_path_leaves_original(self):
+        rb = self._make_save_test_builder()
+        original = os.path.join(self.testdir, 'original.builder')
+        data, expected = self._save_and_snapshot(rb, original)
+        target = os.path.join(self.testdir, 'copy.builder')
+        rb.version += 1
+        rb.save(target)
+        self._assert_builder_unchanged(original, data, expected)
+        self.assertEqual(dict(expected, version=rb.version),
+                         ring.RingBuilder.load(target).to_dict())
+        self.assertEqual(['copy.builder', 'original.builder'],
+                         sorted(os.listdir(self.testdir)))
+
+    def test_save_retry_after_failure(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'retry.builder')
+        data, expected = self._save_and_snapshot(rb, path)
+        rb.version += 1
+        with mock.patch('swift.common.ring.builder.renamer',
+                        side_effect=OSError('rename failed')):
+            with self.assertRaisesRegex(OSError, 'rename failed'):
+                rb.save(path)
+        self._assert_builder_unchanged(path, data, expected)
+        rb.save(path)
+        self.assertEqual(dict(expected, version=rb.version),
+                         ring.RingBuilder.load(path).to_dict())
+        self.assertEqual(['retry.builder'], os.listdir(self.testdir))
+
+    def test_save_readers_see_old_or_new_file(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'reader.builder')
+        rb.save(path)
+        old = ring.RingBuilder.load(path).to_dict()
+        rb.version += 1
+        seen = []
+        rename = os.rename
+
+        def observe(src, dst):
+            seen.append(ring.RingBuilder.load(path).to_dict())
+            rename(src, dst)
+            seen.append(ring.RingBuilder.load(path).to_dict())
+
+        with mock.patch('os.rename', observe):
+            rb.save(path)
+        self.assertEqual([old, dict(old, version=rb.version)], seen)
+
+    def test_save_with_concurrent_reader(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'live.builder')
+        rb.save(path)
+        old = ring.RingBuilder.load(path).to_dict()
+        first = rb.version
+        last = first + 20
+        ready, updated, stop = Event(), Event(), Event()
+
+        def read():
+            while not stop.is_set():
+                state = ring.RingBuilder.load(path).to_dict()
+                version = state['version']
+                self.assertTrue(first <= version <= last)
+                self.assertEqual(dict(old, version=version), state)
+                ready.set()
+                if version > first:
+                    updated.set()
+                stop.wait(0.001)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(read)
+            try:
+                self.assertTrue(ready.wait(5), 'reader did not start')
+                for version in range(first + 1, last + 1):
+                    rb.version = version
+                    rb.save(path)
+                    if version == first + 1:
+                        self.assertTrue(updated.wait(5), 'update unseen')
+            finally:
+                stop.set()
+                reader.result(timeout=5)
+        self.assertEqual(last, ring.RingBuilder.load(path).version)
+
+    def test_save_keeps_pickle_format(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'format.builder')
+        rb.save(path)
+        rb.version += 1
+        rb.save(path)
+        with open(path, 'rb') as fp:
+            self.assertEqual(b'\x80\x02', fp.read(2))  # Pickle protocol 2
+            fp.seek(0)
+            self.assertEqual(rb.to_dict(), pickle.load(fp))
+            self.assertEqual(b'', fp.read())
+
+    def test_save_does_not_change_file_mode(self):
+        rb = self._make_save_test_builder()
+        path = os.path.join(self.testdir, 'mode.builder')
+        rb.save(path)
+        initial_id = rb.id
+        for mode in (0o600, 0o640, 0o644, 0o660, 0o664):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(path, mode)
+                for _ in range(3):
+                    rb.version += 1
+                    rb.save(path)
+                    self.assertEqual(mode, stat.S_IMODE(os.stat(path).st_mode))
+                    loaded = ring.RingBuilder.load(path)
+                    self.assertEqual(rb.version, loaded.version)
+                    self.assertEqual(initial_id, loaded.id)
+
+    def test_first_save_mode_within_umask(self):
+        rb = self._make_save_test_builder()
+        for mask in (0o022, 0o077, 0o277):
+            with self.subTest(mask=oct(mask)):
+                path = os.path.join(self.testdir, '%03o.builder' % mask)
+                previous = os.umask(mask)
+                try:
+                    rb.save(path)
+                finally:
+                    os.umask(previous)
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+                self.assertEqual(0, mode & ~(0o666 & ~mask))
+
+    def test_save_chmod_failure(self):
+        self._check_failed_save_preserves_builder(
+            mock.patch('os.chmod',
+                       side_effect=PermissionError('chmod failed')),
+            'chmod failed')
+
+    def test_save_stat_failure(self):
+        target = os.path.abspath(os.path.join(self.testdir,
+                                              'test_save.builder'))
+        real_stat = os.stat
+
+        def fail_target(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError('stat failed')
+            return real_stat(path, *args, **kwargs)
+
+        self._check_failed_save_preserves_builder(
+            mock.patch('os.stat', fail_target), 'stat failed')
 
     def test_id(self):
         rb = ring.RingBuilder(8, 3, 1)
